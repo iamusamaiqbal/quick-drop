@@ -1,0 +1,8 @@
+# Assign a reviewer for all files
+* @github-username
+
+# Backend reviewer
+/backend/ @backend-username
+
+# Frontend reviewer
+/frontend/ @frontend-username
