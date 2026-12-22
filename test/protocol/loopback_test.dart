@@ -15,6 +15,7 @@ Future<(SessionResult, SessionResult, IncomingRequest?, String?, String?)> runTr
   required Future<bool> Function(IncomingRequest) decide,
   void Function(OutboundSession)? onOutbound,
   void Function(InboundSession)? onInbound,
+  ProgressCallback? onSenderProgress,
 }) async {
   final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   IncomingRequest? seen;
@@ -38,6 +39,7 @@ Future<(SessionResult, SessionResult, IncomingRequest?, String?, String?)> runTr
     localEndpointId: randomEndpointId(),
     files: files,
     onPin: (pin) => senderPin = pin,
+    onProgress: onSenderProgress,
   );
   onOutbound?.call(out);
   final outResult = await out.run().timeout(const Duration(seconds: 30));
@@ -138,16 +140,66 @@ void main() {
     expect(dest.listSync(), isEmpty);
   });
 
-  test('sender canceling mid-transfer is reported and partials are removed', () async {
+  test('receiver canceling after the sender sent every byte is reported to the sender',
+      () async {
     final files = [await makeFile(src, 'big.bin', 40 * 1024 * 1024)];
+    late InboundSession receiver;
     final (out, inn, _, _, _) = await runTransfer(
       files: files,
       dest: dest,
       decide: (_) async => true,
-      onOutbound: (o) => Timer(const Duration(milliseconds: 300), o.cancel),
+      onInbound: (i) => receiver = i,
+      onSenderProgress: (done, total) {
+        if (total > 0 && done == total) receiver.cancel();
+      },
+    );
+    // The receiver may still finish first; either way both sides must agree.
+    if (inn.outcome == TransferOutcome.completed) {
+      expect(out.outcome, TransferOutcome.completed);
+    } else {
+      expect(inn.outcome, TransferOutcome.canceledByUser);
+      expect(out.outcome, TransferOutcome.canceledByPeer, reason: '${out.error}');
+      expect(dest.listSync(), isEmpty);
+    }
+  });
+
+  test('sender canceling mid-transfer is reported and partials are removed', () async {
+    final files = [await makeFile(src, 'big.bin', 40 * 1024 * 1024)];
+    late OutboundSession sender;
+    final (out, inn, _, _, _) = await runTransfer(
+      files: files,
+      dest: dest,
+      decide: (_) async => true,
+      onOutbound: (o) => sender = o,
+      onSenderProgress: (done, total) {
+        if (done >= total ~/ 2) sender.cancel();
+      },
     );
     expect(out.outcome, TransferOutcome.canceledByUser);
     expect(inn.outcome, TransferOutcome.canceledByPeer);
     expect(dest.listSync(), isEmpty);
+  });
+
+  test('sender canceling after every byte went out: both sides agree', () async {
+    final files = [await makeFile(src, 'big.bin', 40 * 1024 * 1024)];
+    late OutboundSession sender;
+    final (out, inn, _, _, _) = await runTransfer(
+      files: files,
+      dest: dest,
+      decide: (_) async => true,
+      onOutbound: (o) => sender = o,
+      onSenderProgress: (done, total) {
+        if (total > 0 && done == total) sender.cancel();
+      },
+    );
+    if (inn.outcome == TransferOutcome.completed) {
+      expect(out.outcome, TransferOutcome.completed);
+      expect(await File(p.join(dest.path, 'big.bin')).readAsBytes(),
+          await File(files.single.path).readAsBytes());
+    } else {
+      expect(inn.outcome, TransferOutcome.canceledByPeer);
+      expect(out.outcome, TransferOutcome.canceledByUser);
+      expect(dest.listSync(), isEmpty);
+    }
   });
 }

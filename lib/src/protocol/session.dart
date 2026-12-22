@@ -96,6 +96,10 @@ abstract class _SessionBase {
   final Queue<wf.V1Frame> _sharingFrames = Queue();
   final Queue<Completer<wf.V1Frame>> _sharingWaiters = Queue();
   Object? _pumpError;
+
+  /// Whether the peer hung up on purpose with DISCONNECTION. A receiver does
+  /// that once it has saved everything, but not when it was canceled.
+  bool peerDisconnected = false;
   final Completer<void> _peerClosed = Completer();
 
   // -- sending ---------------------------------------------------------------
@@ -250,6 +254,7 @@ abstract class _SessionBase {
       case ow.V1Frame_FrameType.KEEP_ALIVE:
         if (!v1.keepAlive.ack) sendKeepAlive(ack: true);
       case ow.V1Frame_FrameType.DISCONNECTION:
+        peerDisconnected = true;
         throw ConnectionClosedException();
       default:
         break;
@@ -327,6 +332,12 @@ abstract class _SessionBase {
 
   Future<void> waitForPeerClose(Duration timeout) =>
       _peerClosed.future.timeout(timeout, onTimeout: () {});
+
+  /// Whether the peer sent CANCEL that nothing has read yet, or the pump
+  /// stopped because the peer canceled.
+  bool get peerCanceled =>
+      _pumpError is PeerCanceledException ||
+      _sharingFrames.any((f) => f.type == wf.V1Frame_FrameType.CANCEL);
 
   Future<void> shutdown() async {
     _keepAlive?.cancel();
@@ -831,6 +842,7 @@ class OutboundSession extends _SessionBase {
           var offset = 0;
           while (offset < f.size) {
             if (canceled) throw UserCanceledException();
+            if (peerCanceled) throw PeerCanceledException();
             if (_pumpError != null) throw _pumpError!;
             final chunk = await raf.read(fileChunkSize);
             if (chunk.isEmpty) throw ProtocolException('${f.name} changed while sending');
@@ -862,7 +874,25 @@ class OutboundSession extends _SessionBase {
         }
       }
       // Give the receiver time to finish writing, then hang up.
-      await waitForPeerClose(const Duration(seconds: 10));
+      final hungUp = await Future.any<bool>([
+        waitForPeerClose(const Duration(seconds: 10)).then((_) => true),
+        _localCancel.future.then((_) => false),
+      ]);
+      if (!hungUp && !peerDisconnected) {
+        // Canceled while the receiver was still saving. If it finishes before
+        // the CANCEL reaches it, the files are there: report what happened.
+        sendCancel();
+        try {
+          await conn.flush();
+        } catch (_) {}
+        await waitForPeerClose(const Duration(seconds: 2));
+        if (!peerDisconnected || peerCanceled) {
+          return SessionResult(TransferOutcome.canceledByUser);
+        }
+      }
+      // Every byte went out, but the receiver may have canceled before it
+      // finished saving them.
+      if (peerCanceled) throw PeerCanceledException();
       sendDisconnection();
       return SessionResult(TransferOutcome.completed);
     } on UserCanceledException {
