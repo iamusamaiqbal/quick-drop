@@ -105,6 +105,26 @@ void main() {
     expect(dest.listSync(), isEmpty);
   });
 
+  test('keep-alives during a large send do not break the connection', () async {
+    final files = [await makeFile(src, 'big.bin', 40 * 1024 * 1024)];
+    late OutboundSession sender;
+    Timer? keepAlives;
+    final (out, inn, _, _, _) = await runTransfer(
+      files: files,
+      dest: dest,
+      onOutbound: (o) => sender = o,
+      decide: (_) async {
+        keepAlives = Timer.periodic(
+            const Duration(milliseconds: 1), (_) => sender.sendKeepAlive());
+        return true;
+      },
+    ).whenComplete(() => keepAlives?.cancel());
+    expect(out.outcome, TransferOutcome.completed, reason: '${out.error}');
+    expect(inn.outcome, TransferOutcome.completed, reason: '${inn.error}');
+    expect(await File(p.join(dest.path, 'big.bin')).readAsBytes(),
+        await File(files.single.path).readAsBytes());
+  });
+
   test('receiver canceling mid-transfer stops the sender and removes partials', () async {
     final files = [await makeFile(src, 'big.bin', 40 * 1024 * 1024)];
     final (out, inn, _, _, _) = await runTransfer(
