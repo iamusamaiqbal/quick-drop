@@ -40,6 +40,11 @@ class FrameConnection {
   Object? _closedError;
   bool _closed = false;
 
+  /// Set while [flush] is running. The socket rejects writes during that time,
+  /// so frames written meanwhile wait in [_heldBack].
+  Completer<void>? _flushing;
+  final List<List<int>> _heldBack = [];
+
   bool get isClosed => _closed;
 
   String get remoteAddress {
@@ -100,8 +105,19 @@ class FrameConnection {
     return c.future;
   }
 
+  /// Queues [frame] for sending. Safe to call while a [flush] is running:
+  /// frames always go out in the order they were written. Encrypted frames
+  /// carry sequence numbers, so losing or reordering one ends the connection.
   void write(List<int> frame) {
     if (_closed) throw ConnectionClosedException();
+    if (_flushing != null) {
+      _heldBack.add(frame);
+      return;
+    }
+    _writeNow(frame);
+  }
+
+  void _writeNow(List<int> frame) {
     final len = frame.length;
     final header = Uint8List(4)
       ..[0] = (len >> 24) & 0xff
@@ -113,12 +129,21 @@ class FrameConnection {
   }
 
   Future<void> flush() async {
+    while (_flushing != null) {
+      await _flushing!.future;
+    }
     if (_closed) return;
+    final done = _flushing = Completer<void>();
     try {
       await socket.flush();
     } catch (e) {
       _close(e);
       rethrow;
+    } finally {
+      _flushing = null;
+      if (!_closed) _heldBack.forEach(_writeNow);
+      _heldBack.clear();
+      done.complete();
     }
   }
 
@@ -132,6 +157,14 @@ class FrameConnection {
   }
 
   Future<void> close() async {
+    // Let a running flush finish so frames held back during it (a final
+    // CANCEL or DISCONNECTION) still go out.
+    final flushing = _flushing;
+    if (flushing != null) {
+      try {
+        await flushing.future.timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
     _close(ConnectionClosedException());
     try {
       await socket.flush().timeout(const Duration(seconds: 2));
