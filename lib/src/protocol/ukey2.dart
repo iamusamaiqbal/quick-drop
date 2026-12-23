@@ -34,13 +34,18 @@ class SessionKeys {
 }
 
 /// Quick Share's 4-digit PIN derived from the UKEY2 auth string.
+///
+/// Google's reference implementations (Java, C++) use a truncating `%`, whose
+/// result keeps the sign of the dividend. Dart's `%` is Euclidean (never
+/// negative), so we must use `remainder()` here; otherwise about half of all
+/// handshakes would show a different PIN than the phone does.
 String pinFromAuthKey(List<int> authKey) {
   var hash = 0;
   var multiplier = 1;
   for (final b in authKey) {
     final signed = b > 127 ? b - 256 : b;
-    hash = (hash + signed * multiplier) % 9973;
-    multiplier = (multiplier * 31) % 9973;
+    hash = (hash + signed * multiplier).remainder(9973);
+    multiplier = (multiplier * 31).remainder(9973);
   }
   return hash.abs().toString().padLeft(4, '0');
 }

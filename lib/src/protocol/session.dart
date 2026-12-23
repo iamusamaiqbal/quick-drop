@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
@@ -25,6 +26,21 @@ const Duration userDecisionTimeout = Duration(minutes: 2);
 const Duration keepAliveInterval = Duration(seconds: 10);
 const int fileChunkSize = 512 * 1024;
 const int maxBytesPayload = 5 * 1024 * 1024;
+
+/// How many BYTES payloads may be reassembled at once. Real senders send them
+/// one after another; the cap stops a peer that has only completed the
+/// handshake (no user approval yet) from making us buffer
+/// unlimited × [maxBytesPayload] bytes.
+const int maxConcurrentBytesPayloads = 8;
+
+/// Most text items (links, notes…) one transfer may announce. Each can be up
+/// to [maxBytesPayload] bytes once accepted.
+const int maxTextItems = 100;
+
+/// Largest file name we write, in UTF-8 bytes. macOS limits a name to 255
+/// bytes (NAME_MAX); this leaves room for the hidden
+/// `.<name>.quickdroppart` temp name and a " 2"-style suffix.
+const int maxFileNameBytes = 200;
 
 enum TransferOutcome {
   completed,
@@ -266,6 +282,10 @@ abstract class _SessionBase {
     final id = header.id.toInt();
     if (header.totalSize.toInt() > maxBytesPayload) {
       throw ProtocolException('bytes payload too large');
+    }
+    if (!_bytesBuffers.containsKey(id) &&
+        _bytesBuffers.length >= maxConcurrentBytesPayloads) {
+      throw ProtocolException('too many bytes payloads in flight');
     }
     final buf = _bytesBuffers.putIfAbsent(id, BytesBuilder.new);
     if (chunk.offset.toInt() != buf.length) {
@@ -548,6 +568,22 @@ class InboundSession extends _SessionBase {
   }
 
   IncomingRequest _prepare(wf.IntroductionFrame intro, String pin) {
+    if (intro.textMetadata.length > maxTextItems) {
+      throw ProtocolException('too many text items');
+    }
+    // Every attachment must have its own payload id, otherwise one entry
+    // silently replaces another and the user is shown files that never arrive.
+    final ids = <int>{};
+    for (final id in [
+      ...intro.fileMetadata.map((f) => f.payloadId.toInt()),
+      ...intro.textMetadata.map((t) => t.payloadId.toInt()),
+    ]) {
+      if (!ids.add(id)) throw ProtocolException('duplicate payload id');
+    }
+    if (intro.fileMetadata.any((f) => f.size.isNegative) ||
+        intro.textMetadata.any((t) => t.size.isNegative)) {
+      throw ProtocolException('negative attachment size');
+    }
     _introFiles = List.of(intro.fileMetadata);
     for (final t in intro.textMetadata) {
       _texts[t.payloadId.toInt()] = t;
@@ -600,8 +636,13 @@ class InboundSession extends _SessionBase {
 
   @override
   bool onBytesPayload(int id, Uint8List data) {
-    final meta = _texts.remove(id);
-    if (meta == null) return false;
+    if (!_texts.containsKey(id)) return false;
+    // Like files, text is only accepted after the user says yes; otherwise a
+    // sender could make us store data while the prompt is still showing.
+    if (_allDone == null) {
+      throw ProtocolException('text payload that was not accepted');
+    }
+    final meta = _texts.remove(id)!;
     final text = _decodeUtf8(data) ?? String.fromCharCodes(data);
     _receivedTexts.add(ReceivedText(_textKind(meta.type), text));
     _doneBytes += data.length;
@@ -632,6 +673,11 @@ class InboundSession extends _SessionBase {
       onProgress?.call(_doneBytes, _totalBytes);
     }
     if ((chunk.flags & 1) == 1) {
+      // A "last chunk" flag before all announced bytes arrived means the file
+      // is truncated; never present it as a finished download.
+      if (file.received != file.meta.size.toInt()) {
+        throw ProtocolException('file is smaller than announced');
+      }
       await file.raf!.close();
       file.raf = null;
       await File(file.partPath).rename(file.finalPath);
@@ -679,9 +725,16 @@ String sanitizeFileName(String raw) {
     name = name.substring(1);
   }
   if (name.isEmpty) name = 'File';
-  if (name.length > 200) {
-    final ext = p.extension(name);
-    name = name.substring(0, 200 - ext.length) + ext;
+  // Limit by UTF-8 bytes (what the file system counts), not UTF-16 units:
+  // 200 CJK characters are 600 bytes and would fail with ENAMETOOLONG.
+  if (utf8.encode(name).length > maxFileNameBytes) {
+    var ext = p.extension(name);
+    // Keep only a plausible extension; a very long one (".aaaa…") would
+    // leave no room for the rest of the name.
+    if (utf8.encode(ext).length > 16) ext = '';
+    final stem = name.substring(0, name.length - ext.length);
+    final room = maxFileNameBytes - utf8.encode(ext).length;
+    name = utf8.decode(truncateUtf8(stem, room)) + ext;
   }
   return name;
 }
@@ -844,7 +897,9 @@ class OutboundSession extends _SessionBase {
             if (canceled) throw UserCanceledException();
             if (peerCanceled) throw PeerCanceledException();
             if (_pumpError != null) throw _pumpError!;
-            final chunk = await raf.read(fileChunkSize);
+            // Never read past the announced size: if the file grew after it
+            // was chosen, the receiver would reject the extra bytes.
+            final chunk = await raf.read(math.min(fileChunkSize, f.size - offset));
             if (chunk.isEmpty) throw ProtocolException('${f.name} changed while sending');
             sendOffline(_v1(ow.V1Frame_FrameType.PAYLOAD_TRANSFER, (v) {
               v.payloadTransfer = ow.PayloadTransferFrame()

@@ -64,6 +64,21 @@ void main() {
     expect(pinFromAuthKey(List.filled(32, 0)), '0000');
   });
 
+  // Reference values follow Google's Java/C++ implementation, where `%`
+  // truncates toward zero and keeps the sign of the running hash.
+  test('PIN matches the reference algorithm when the hash goes negative', () {
+    // 0xFF is -1 as a signed byte: hash = -1, abs = 1.
+    expect(pinFromAuthKey([0xff]), '0001');
+    // -128 + (-128 * 31) = -4096.
+    expect(pinFromAuthKey([0x80, 0x80]), '4096');
+    expect(
+        pinFromAuthKey([
+          62, 19, 138, 131, 155, 52, 104, 244, 235, 40, 225, 191, 238, 42, 2, 200, //
+          239, 193, 17, 116, 27, 236, 40, 125, 235, 7, 76, 79, 30, 57, 119, 165,
+        ]),
+        '5333');
+  });
+
   test('AES-GCM round trip', () {
     final key = randomBytes(16);
     final iv = randomBytes(12);

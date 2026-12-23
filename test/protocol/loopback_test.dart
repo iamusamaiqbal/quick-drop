@@ -99,6 +99,18 @@ void main() {
     expect(await File(p.join(dest.path, 'a 2.txt')).length(), 100);
   });
 
+  test('a file that grew after it was chosen sends only the announced bytes', () async {
+    final chosen = await makeFile(src, 'growing.log', 1000);
+    // The file grows by 600 KB between being chosen and being sent.
+    await File(chosen.path).writeAsBytes(randomBytes(600 * 1024), mode: FileMode.append);
+    final (out, inn, _, _, _) =
+        await runTransfer(files: [chosen], dest: dest, decide: (_) async => true);
+    expect(out.outcome, TransferOutcome.completed, reason: '${out.error}');
+    expect(inn.outcome, TransferOutcome.completed, reason: '${inn.error}');
+    final original = await File(chosen.path).readAsBytes();
+    expect(await File(p.join(dest.path, 'growing.log')).readAsBytes(), original.sublist(0, 1000));
+  });
+
   test('declining tells the sender', () async {
     final files = [await makeFile(src, 'x.bin', 1000)];
     final (out, inn, _, _, _) = await runTransfer(files: files, dest: dest, decide: (_) async => false);
